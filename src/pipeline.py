@@ -19,7 +19,9 @@ from src.fetcher.article_extractor import fetch_article_body
 from src.images.fallback_generator import generate_fallback_images
 from src.images.pexels_client import PexelsClient
 from src.images.unsplash_client import UnsplashClient
-from src.script_gen.claude_scriptwriter import ClaudeScriptWriter, TokenBudgetExhausted
+from src.script_gen.claude_scriptwriter import (
+    EXPLAINER_THRESHOLD_CHARS, ClaudeScriptWriter, TokenBudgetExhausted,
+)
 from src.translator.claude_translator import ClaudeTranslator
 from src.tts.voicevox_client import VoicevoxClient
 from src.uploader.youtube_uploader import YouTubeUploader
@@ -195,6 +197,8 @@ _NOT_NEWS_TITLE_RE = re.compile(r"お知らせ|編集部から|出展します|�
 # これ未満の素材では「何が起きたのか」を説明しきれず、尺を一般論で埋めることになる。
 _MIN_EXPLAINABLE_CHARS = 300
 _MAX_ITEMS_SCANNED = 6
+# この量があれば事実だけで本編の中盤まで書ける。未満の記事は背景解説を足す。
+_RICH_ITEM_CHARS = 900
 
 
 def _select_explainable_item(config: dict, dedup, channel: dict) -> dict | None:
@@ -203,6 +207,9 @@ def _select_explainable_item(config: dict, dedup, channel: dict) -> dict | None:
     aggregator はスコア順の先頭を返すだけなので、媒体の告知（本番で「編集部からの
     お知らせ」が選ばれていた）や本文の取れない記事もそのまま台本に回っていた。
     基準を満たす記事が無いときは投稿を止めず、最も素材の多かった記事を返す。
+
+    本文が _RICH_ITEM_CHARS 以上の記事が見つかれば即採用する。見つからなければ
+    スキャンした中で最も素材の多い記事を返す（本文が多いほど本編の事実部分が厚くなる）。
     """
     best, best_chars = None, -1
     for _ in range(_MAX_ITEMS_SCANNED):
@@ -215,14 +222,34 @@ def _select_explainable_item(config: dict, dedup, channel: dict) -> dict | None:
             continue
         item["body"] = fetch_article_body(item.get("url", ""))
         chars = len((item["body"] or item.get("summary", "")).strip())
-        if chars >= _MIN_EXPLAINABLE_CHARS:
+        if chars >= _RICH_ITEM_CHARS:
+            logger.info(f"Selected rich item ({chars} chars): '{item['title']}'")
             return item
-        logger.info(f"Skipped thin item ({chars} chars): '{item['title']}'")
+        logger.info(f"Item has {chars} chars, looking for a richer one: '{item['title']}'")
         if chars > best_chars:
             best, best_chars = item, chars
     if best:
-        logger.warning(f"No item reached {_MIN_EXPLAINABLE_CHARS} chars — using best ({best_chars} chars)")
+        if best_chars < _MIN_EXPLAINABLE_CHARS:
+            logger.warning(f"No item reached {_MIN_EXPLAINABLE_CHARS} chars — using best ({best_chars} chars)")
+        else:
+            logger.info(f"Using richest scanned item ({best_chars} chars): '{best['title']}'")
     return best
+
+
+def _generate_main_script(writer: ClaudeScriptWriter, item: dict, channel: dict) -> dict:
+    """本文が短い記事は背景解説付きで書く。失敗したら従来の記事だけの台本に戻す。"""
+    chars = len(((item.get("body") or "").strip() or item.get("summary", "")).strip())
+    if chars >= EXPLAINER_THRESHOLD_CHARS:
+        return writer.generate(item, channel=channel)
+    logger.info(f"Article has {chars} chars — writing news + background explainer")
+    try:
+        return writer.generate_explainer(item, channel=channel)
+    except Exception as e:
+        cause = e.last_attempt.exception() if hasattr(e, "last_attempt") else e
+        if isinstance(cause, TokenBudgetExhausted):
+            raise
+        logger.warning(f"Explainer failed, falling back to article-only script: {cause!r}")
+        return writer.generate(item, channel=channel)
 
 
 def _pick_deep_dive_topic(config: dict) -> tuple[dict, dict]:
@@ -679,7 +706,7 @@ def run_pipeline(config: dict = None, skip_upload: bool = False):
                 # 台本の素材は要約(百数十字)ではなく記事本文から取る
                 if not item.get("body"):
                     item["body"] = fetch_article_body(item.get("url", ""))
-                script_data = writer.generate(item, channel=channel)
+                script_data = _generate_main_script(writer, item, channel)
                 break
             except Exception as e:
                 cause = e.last_attempt.exception() if hasattr(e, "last_attempt") else e

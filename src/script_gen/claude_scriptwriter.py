@@ -373,6 +373,36 @@ _RESEARCH_PROMPT = """\
 最初の1行目に「テーマ:【抽出した教育的テーマ名】」と書き、その後にレポートを500〜700文字で書く。マークダウン不要。テキストのみ。
 """
 
+# 記事が薄いときの本編（generate_explainer）。9〜12段落 ≒ 3〜4分。
+# 背景資料と合わせても _MAX_MATERIAL_CHARS(2600) に収め、gpt-oss-120b の TPM 8,000 を超えない。
+_EXPLAINER_SEGMENTS = (9, 12)
+_EXPLAINER_ARTICLE_CHARS = 900
+_MIN_BACKGROUND_CHARS = 400
+# これ以上の記事本文があれば、記事だけで十分な尺が取れるので背景解説は足さない。
+EXPLAINER_THRESHOLD_CHARS = 2000
+
+_BACKGROUND_PROMPT = """\
+以下のニュースを視聴者に解説する動画を作るための「背景資料」を日本語で書いてください。
+ニュースそのものの説明ではなく、このニュースを理解するのに必要な背景知識を書きます。
+
+## ニュース
+タイトル: {title}
+本文: {article}
+
+## 書く内容（このニュースに関係するものだけ）
+- 登場する組織・人物・製品・制度が何なのか（初めて聞く人向けに）
+- なぜこれが話題・問題になるのか（仕組み・理由）
+- 関係する制度・技術・業界の一般的な仕組み
+- 視聴者の生活にどう関係するか、視聴者が気をつける点
+
+## 厳守
+- **百科事典に載っているレベルの、確実な一般知識だけを書く。** 年号・数値・人名が不確かなら書かない。
+- ニュース本文に書かれていない「今回の出来事の詳細」（日時・金額・発言・結果・理由）を作らない。
+- 「過去に〜という事例があった」「〜と評価された」のような個別の出来事・評判・売上は、誰もが知る有名な出来事以外は書かない。
+- 「〜と考えられる」「〜とみられる」などの推測を書かない。
+- 800〜1000文字。マークダウン・見出し不要。テキストのみ。
+"""
+
 SCRIPT_PROMPT = """\
 あなたはYouTubeチャンネル「{channel_name}」のプロデューサーです。
 ナレータースタイル: {script_style}
@@ -558,14 +588,15 @@ class ClaudeScriptWriter:
         self._salvage: tuple[float, dict, int, int | None, str] | None = None
 
     @retry(stop=stop_after_attempt(2), wait=wait_exponential(multiplier=2, min=4, max=30))
-    def generate(self, item: dict, channel: dict = None) -> dict:
+    def generate(self, item: dict, channel: dict = None,
+                 segments: tuple[int, int] | None = None) -> dict:
         ch    = channel or {}
         hints = _load_hints(channel_id=ch.get("id"))
 
         # 素材は本文を優先。要約しか無い記事に長尺を要求すると、埋めるために
         # 元記事に無い事実を創作する。素材の量に応じて段落数の要求を変える。
         material = _trim_material((item.get("body") or "").strip() or item.get("summary", ""))
-        min_segments, max_segments = _segment_range(len(material))
+        min_segments, max_segments = segments or _segment_range(len(material))
 
         prompt = SCRIPT_PROMPT.format(
             channel_name=ch.get("name", "ニュース"),
@@ -880,6 +911,41 @@ class ClaudeScriptWriter:
             + f" for: {original_title}"
         )
         return text
+
+    def generate_explainer(self, item: dict, channel: dict = None) -> dict:
+        """記事が薄いときの本編: ニュースの事実 + 背景解説で 3〜4 分にする。
+
+        素材量で段落数を絞る方式だと、直近10回中7回が4段落・約1.4分の本編になり
+        （最短41秒）、再生の中央値が 36 → 10 に落ちた。事実は記事から、尺は
+        「なぜ話題なのか・仕組み・過去の経緯」の背景解説で埋める。背景は記事に無い
+        内容なので、照合の素材に背景資料も含めて _verify_facts を通す。
+        """
+        article = _trim_material((item.get("body") or "").strip() or item.get("summary", ""))
+        article = article[:_EXPLAINER_ARTICLE_CHARS]
+        if "。" in article and len(article) == _EXPLAINER_ARTICLE_CHARS:
+            article = article.rsplit("。", 1)[0] + "。"
+
+        prompt = _BACKGROUND_PROMPT.format(title=item.get("title", ""), article=article)
+        kwargs = {"model": self.research_model,
+                  "messages": [{"role": "user", "content": prompt}],
+                  **call_kwargs(self.research_model)}
+        response = self._create_waiting_briefly(kwargs)
+        background = (response.choices[0].message.content or "").strip()
+        usage = getattr(response, "usage", None)
+        if usage:
+            _spend_tokens(self.research_model, usage.total_tokens)
+        logger.info(f"Background research generated ({len(background)} chars) for: {item.get('title', '')}")
+        if len(background) < _MIN_BACKGROUND_CHARS:
+            raise ValueError(f"背景資料が短すぎる（{len(background)}字）")
+
+        combined = dict(item)
+        combined["body"] = (
+            f"【ニュース本文】{article}\n\n"
+            f"【背景資料（1段落目〜3段落目はニュース本文の事実を優先し、"
+            f"4段落目以降でこの背景を使って仕組み・影響を解説する。今回の出来事の理由や"
+            f"過去の個別事例を推測で書き足さない）】{background}"
+        )
+        return self.generate(combined, channel=channel, segments=_EXPLAINER_SEGMENTS)
 
     def generate_deep_dive(self, original_title: str, channel: dict = None) -> dict:
         """2-step deep dive: research → script.
